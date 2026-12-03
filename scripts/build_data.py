@@ -28,7 +28,10 @@ import time
 import urllib.parse
 import urllib.request
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "_raw")
@@ -40,20 +43,18 @@ ARCHIVE = "https://static.prts.wiki/app/spdatabase/archive/"
 MEDIA = "https://media.prts.wiki/"
 AVATAR = "https://torappu.prts.wiki/assets/char_avatar/"
 
-# PRTS「装备数据库」小节（卫戍协议·规程 / PRTS盟约记录）
+# PRTS「卫戍协议·规程 / PRTS盟约记录」子页面（PRTS 已拆分为独立子页）
 WIKI_EQUIP = (
     "https://prts.wiki/index.php?title=%E5%8D%AB%E6%88%8D%E5%8D%8F%E8%AE%AE%C2%B7%E8%A7%84%E7%A8%8B"
-    "/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95&action=raw&section=10"
+    "/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95/%E8%A3%85%E5%A4%87%E6%95%B0%E6%8D%AE%E5%BA%93&action=raw"
 )
 WIKI_COVENANT = (
-    'https://prts.wiki/index.php?title=%E5%8D%AB%E6%88%8D%E5%8D%8F%E8%AE%AE%C2%B7%E8%A7%84%E7%A8%8B'
-    '/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95&action=raw&section=2',
-    'https://prts.wiki/index.php?title=%E5%8D%AB%E6%88%8D%E5%8D%8F%E8%AE%AE%C2%B7%E8%A7%84%E7%A8%8B'
-    '/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95&action=raw&section=3',
+    "https://prts.wiki/index.php?title=%E5%8D%AB%E6%88%8D%E5%8D%8F%E8%AE%AE%C2%B7%E8%A7%84%E7%A8%8B"
+    "/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95/%E7%9B%9F%E7%BA%A6%E6%8A%A5%E5%91%8A&action=raw",
 )
 WIKI_STRATEGY = (
     "https://prts.wiki/index.php?title=%E5%8D%AB%E6%88%8D%E5%8D%8F%E8%AE%AE%C2%B7%E8%A7%84%E7%A8%8B"
-    "/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95&action=raw&section=4"
+    "/PRTS%E7%9B%9F%E7%BA%A6%E8%AE%B0%E5%BD%95/%E7%AD%96%E7%95%A5%E6%8A%A5%E5%91%8A&action=raw"
 )
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -79,9 +80,9 @@ SEASONS = [
     {
         "id": "perm",
         "name": "规程序列",
-        "subtitle": "常驻协议 · V3.1",
+        "subtitle": "常驻协议 · V3.1.1",
         "source": "activity_table",
-        "path": ["activity", "AUTOCHESS", "act3autochess", "V3_1"],
+        "path": ["activity", "AUTOCHESS", "act3autochess", "V3_1_1"],
         "extra": ["autoChessData"],
     },
 ]
@@ -96,8 +97,8 @@ def log(msg):
     print(msg, flush=True)
 
 
-def fetch(url, dest, retries=3):
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+def fetch(url, dest, retries=3, force=False):
+    if not force and os.path.exists(dest) and os.path.getsize(dest) > 0:
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     last = None
@@ -153,9 +154,9 @@ def download_image(url, dest, max_size=0, quality=86):
         return False
 
 
-def fetch_text(url, dest, retries=3):
+def fetch_text(url, dest, retries=3, force=False):
     """下载纯文本（带浏览器请求头，绕过 PRTS 对默认 UA 的限制）。"""
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+    if not force and os.path.exists(dest) and os.path.getsize(dest) > 0:
         return io.open(dest, encoding="utf-8").read()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     last = None
@@ -182,20 +183,11 @@ WIKI_COLORS = {
 
 
 def wiki_markup(text):
-    """wiki 语法转站点富文本：{{color|#hex|x}} -> <c:#hex>x</>，<br> -> 换行。"""
+    """wiki 语法转站点富文本：展开嵌套模板（color / 发光 / 修正lite 等），<br> -> 换行。"""
     if not text:
         return ""
-
-    def color_repl(m):
-        c = m.group(1).strip()
-        body = m.group(2)
-        c = WIKI_COLORS.get(c, c)
-        if c.startswith("#") and len(c) == 7:
-            return f"<c:{c}>{body}</>"
-        return body
-
-    s = re.sub(r"\{\{color\|([^|}]+)\|([^}]*)\}\}", color_repl, text)
-    s = re.sub(r"<br\s*/?>", "\n", s)
+    s = re.sub(r"<br\s*/?>", "\n", text)
+    s = expand_wiki_templates(s)
     s = s.replace("'''", "").replace("''", "")
     s = s.replace("&nbsp;", " ")
     return s.strip()
@@ -281,7 +273,7 @@ def resolve_equip_icons(names):
 
 
 def expand_wiki_templates(text):
-    """把 wiki 模板按由内向外展开：color / 术语 / ruby / 其他。"""
+    """把 wiki 模板按由内向外展开：color / 发光 / 修正lite / 异常效果 / 特殊机制 / 术语 / ruby / 其他。"""
     pat = re.compile(r"\{\{([^{}]*)\}\}")
     while True:
         m = pat.search(text)
@@ -293,10 +285,12 @@ def expand_wiki_templates(text):
             c = WIKI_COLORS.get(parts[1].strip(), parts[1].strip())
             body = "|".join(parts[2:])
             rep = f"<c:{c}>{body}</>" if c.startswith("#") and len(c) == 7 else body
+        elif head == "发光" and len(parts) >= 3:
+            rep = parts[2]
+        elif head in ("修正lite", "异常效果", "特殊机制", "ruby") and len(parts) >= 2:
+            rep = parts[1]
         elif head == "术语" and len(parts) >= 3:
             rep = parts[-1]
-        elif head == "ruby" and len(parts) >= 2:
-            rep = parts[1]
         else:
             rep = ""
         text = text[: m.start()] + rep + text[m.end() :]
@@ -465,17 +459,14 @@ STACK_TRIGGERS = [
 ]
 
 
-def parse_stack(desc):
-    """从特质描述中解析一次触发的叠层：目标盟约 / 层数 / 触发时机 / 每回合上限。"""
-    if not desc:
-        return None
-    trig = ""
-    # 先匹配具体事件词（可能出现在 <战斗中> 内部），再退回相位标签
+def _detect_trigger(text):
     for kw, name in [
         ("获得时", "获得时"),
         ("休整期结束时", "休整期结束时"),
         ("进入休整期时", "进入休整期时"),
+        ("休整期开始时", "休整期开始时"),
         ("战斗开始时", "战斗开始时"),
+        ("战斗结束时", "战斗结束时"),
         ("部署时", "部署时"),
         ("开启技能", "每次开启技能"),
         ("刷新时", "刷新时"),
@@ -483,81 +474,193 @@ def parse_stack(desc):
         ("被击倒时", "被击倒时"),
         ("战斗中", "战斗中"),
     ]:
-        if kw in desc:
-            trig = name
-            break
-    # 临时层数转化：场上每有一名【X】干员，转化 N 层【X】临时层数为固定层数
+        if kw in text:
+            return name
+    return ""
+
+
+def parse_stack(desc):
+    """从特质描述中解析叠层规则列表：目标盟约 / 层数 / 触发时机 / 每回合上限 / 动态说明。"""
+    if not desc:
+        return []
+    desc = desc.replace("\\n", "\n")
+    trig = _detect_trigger(desc)
+
+    # 1) 临时层数转化：场上每有一名【X】干员，转化 N 层【X】临时层数为固定层数
     mc = re.search(r"转化\s*<@ba\.vup>\s*(\d+)\s*</>\s*层", desc) or re.search(r"转化\s*(\d+)\s*层", desc)
     if mc and "临时层数" in desc:
         n = int(mc.group(1))
         mcv = re.search(r"【([^】]+)】\s*临时层数", desc)
-        cvs = [mcv.group(1)] if mcv else re.findall(r"【([^】]+)】", desc)
+        cvs = [mcv.group(1)] if mcv else list(dict.fromkeys(re.findall(r"【([^】]+)】", desc)))
         cap = None
         cm2 = re.search(r"至多叠加(\d+)层", desc)
         if cm2:
             cap = int(cm2.group(1))
-        return {
-            "cv": cvs[-1] if cvs else None,
-            "cvs": cvs,
-            "n": n,
-            "trig": trig,
-            "cap": cap,
-            "mode": "convert",
-            "temp": False,
-            "perMember": "每有一名" in desc,
-            "needActive": False,
-        }
+        return [
+            {
+                "cv": cvs[-1] if cvs else None,
+                "cvs": cvs,
+                "n": n,
+                "trig": trig,
+                "cap": cap,
+                "mode": "convert",
+                "temp": False,
+                "perMember": "每有一名" in desc,
+                "needActive": False,
+            }
+        ]
 
-    m = re.search(r"层数\s*<@ba\.vup>\s*\+?(\d+)\s*</>", desc) or re.search(r"层数\s*\+(\d+)", desc)
-    if not m:
-        return None
-    n = int(m.group(1))
-    prefix = desc[: m.start()]
-    cvs = re.findall(r"【([^】]+)】", prefix)
-    cap = None
-    cm = re.search(r"至多叠加(\d+)层", desc)
-    if cm:
-        cap = int(cm.group(1))
+    # 2) 标准数值叠层（支持同一条特质内的多个叠层分句，如安洁莉娜 / 黍 / 逻各斯）
+    pat = re.compile(r"(?:盟约|临时)?层数\s*(?:<@ba\.vup>\s*\+?(\d+)\s*</>|\+(\d+))")
+    matches = list(pat.finditer(desc))
+    if matches:
+        results = []
+        prev_end = 0
+        for idx, m in enumerate(matches):
+            n = int(m.group(1) or m.group(2))
+            seg_before = desc[prev_end : m.start()]
+            # 寻找紧贴当前「层数+N」之前的末尾连续【盟约】标签（避免把条件句里的【盟约】误抓进去）
+            tail_m = re.search(r"((?:【[^】]+】)+)\s*$", seg_before)
+            cvs = list(dict.fromkeys(re.findall(r"【([^】]+)】", tail_m.group(1)))) if tail_m else []
 
-    # 叠层目标与激活要求
-    if cvs:
-        mode, cv = "covenant", cvs[-1]
-    elif "层数最多" in desc:
-        mode, cv = "highest", None
-    elif "核心盟约" in desc and "已激活" in desc:
-        mode, cv = "coreAll", None
-    elif "已激活的盟约" in desc or "已激活盟约" in desc:
-        mode, cv = "all", None
-    else:
-        mode, cv = "core", None
+            # 当前分句后紧跟的上限/备注括号（不越过分句符或下一段匹配）
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(desc)
+            after = desc[m.end() : next_start]
+            next_comma = re.search(r"[，,；;\n]", after)
+            after_seg = after[: next_comma.start()] if next_comma else after
+            cm = re.search(r"至多叠加(\d+)层", after_seg)
+            cap = int(cm.group(1)) if cm else None
+            if cap is None and len(matches) == 1:
+                cm_all = re.search(r"至多叠加(\d+)层", desc)
+                if cm_all:
+                    cap = int(cm_all.group(1))
 
-    need_active = ("无需激活" not in desc) and trig != "获得时"
-    return {
-        "cv": cv,
-        "cvs": cvs if mode == "covenant" else [],
-        "n": n,
-        "trig": trig,
-        "cap": cap,
-        "mode": mode,
-        "temp": "临时层数" in desc,
-        "needActive": need_active,
-    }
+            is_temp = "临时层数" in m.group(0)
+            seg_ctx = seg_before + m.group(0)
+            seg_trig = _detect_trigger(seg_before) or trig
+            if cvs:
+                mode, cv = "covenant", cvs[-1]
+            elif "层数最多" in seg_ctx:
+                mode, cv = "highest", None
+            elif "核心盟约" in seg_ctx and "已激活" in seg_ctx:
+                mode, cv = "coreAll", None
+            elif "附加盟约" in seg_ctx and "已激活" in seg_ctx:
+                mode, cv = "subAll", None
+            elif "已激活的盟约" in seg_ctx or "已激活盟约" in seg_ctx or "盟约层数" in seg_ctx:
+                mode, cv = "all", None
+            else:
+                mode, cv = "core", None
+
+            clause_need_active = ("无需激活" not in (seg_before + after_seg)) and seg_trig != "获得时"
+            item = {
+                "cv": cv,
+                "cvs": cvs if mode == "covenant" else [],
+                "n": n,
+                "trig": seg_trig,
+                "cap": cap,
+                "mode": mode,
+                "temp": is_temp,
+                "needActive": clause_need_active,
+            }
+            if "在整备区也生效" in desc:
+                item["bench"] = True
+            if "整备区每有一名干员" in desc:
+                item["benchCount"] = True
+            if "使整备区每名干员" in desc:
+                item["benchMembers"] = True
+            results.append(item)
+            prev_end = m.end() + len(after_seg)
+        return results
+
+    # 3) 特殊动态公式叠层（无固定数值：矩 / 旅骨 / 极光 / 棘刺 / 阿米娅 / 塔露拉）
+    if "层数" in desc:
+        cap = None
+        cm = re.search(r"至多叠加(\d+)层", desc)
+        if cm:
+            cap = int(cm.group(1))
+        cvs = list(dict.fromkeys(re.findall(r"【([^】]+)】", desc)))
+        note = ""
+        mode = "covenant" if cvs else "all"
+        is_temp = "临时层数" in desc
+        need_active = ("无需激活" not in desc) and trig != "获得时"
+        if "调度中心等级" in desc:
+            note = "调度中心等级×2" if "两倍" in desc else "调度中心等级"
+        elif "售出价格" in desc:
+            note = "售出价格×2" if "2倍" in desc else "售出价格"
+            if not cvs:
+                mode = "all"
+        elif "{showtag_value_1}" in desc:
+            note = "随触发升级"
+        elif "额外" in desc and "提升的层数" in desc:
+            em = re.search(r"\+?(\d+)", desc[desc.find("额外") :])
+            note = f"身前叠层额外+{em.group(1)}" if em else "身前叠层增幅"
+            mode = "all"
+        elif "临时层数提升至" in desc:
+            nums = re.findall(r"提升至(\d+)层", desc)
+            note = f"击倒临时 {'/'.join(nums)} 层" if nums else "临时层数强化"
+        if note:
+            return [
+                {
+                    "cv": cvs[-1] if cvs else None,
+                    "cvs": cvs if mode == "covenant" else [],
+                    "n": 0,
+                    "note": note,
+                    "trig": trig,
+                    "cap": cap,
+                    "mode": mode,
+                    "temp": is_temp,
+                    "needActive": need_active,
+                }
+            ]
+    return []
+
+
+def build_tier_stacks(traits):
+    """解析并去重同一档位的全部叠层规则（消除游戏内多条 garrisonId 重复定义导致的翻倍）。"""
+    out = []
+    seen = set()
+    for tr in traits:
+        for st in parse_stack(tr.get("d", "")):
+            key = (
+                st.get("mode"),
+                tuple(st.get("cvs") or []),
+                st.get("n"),
+                st.get("note", ""),
+                st.get("trig"),
+                st.get("cap"),
+                bool(st.get("temp")),
+                bool(st.get("perMember")),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(st)
+    return out
 
 
 def parse_equip_layers(effect):
-    """装备提供的叠层（不含临时层数）。"""
+    """解析装备提供的叠层（取【基础】档位，支持固定/单次/临时层数）。"""
     txt = re.sub(r"<[^>]+>", "", effect or "")
-    if "层数" not in txt or "临时层数" in txt:
+    # 只解析第一行（【基础】），避免重复抓【进阶】
+    first = txt.splitlines()[0] if txt else ""
+    if "层数" not in first:
         return []
-    m = re.search(r"层数\s*\+(\d+)", txt)
+    m = re.search(r"(临时)?层数\s*\+(\d+)", first)
     if not m:
         return []
+    is_temp = bool(m.group(1))
+    n = int(m.group(2))
     trig = ""
-    if "休整期结束" in txt:
+    if "休整期结束" in first:
         trig = "休整期结束时"
-    elif "装备时" in txt:
+    elif "装备时" in first:
         trig = "装备时"
-    return [{"n": int(m.group(1)), "trig": trig}]
+    elif "造成伤害时" in first or "每场战斗" in first:
+        trig = "战斗中"
+    cm = re.search(r"最多叠加(\d+)层", first)
+    cap = int(cm.group(1)) if cm else None
+    need_active = "无需激活" not in first
+    return [{"n": n, "trig": trig, "temp": is_temp, "cap": cap, "needActive": need_active}]
 
 
 def build_season(cfg, tables):
@@ -653,7 +756,7 @@ def build_season(cfg, tables):
                 "level": (entry.get("status") or {}).get("charLevel"),
                 "bonds": t_bonds,
                 "traits": traits,
-                "stacks": [x for x in (parse_stack(tr["d"]) for tr in traits) if x],
+                "stacks": build_tier_stacks(traits),
                 "desc": entry.get("desc", ""),
             }
 
@@ -703,10 +806,42 @@ def build_season(cfg, tables):
     }
 
 
+def write_payload(payload):
+    out = os.path.join(DATA, "seasons.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    # 同时输出一份 JS 包装，便于直接以 file:// 打开（无需本地服务器）
+    js = os.path.join(DATA, "seasons.js")
+    with open(js, "w", encoding="utf-8") as f:
+        f.write("/* generated by scripts/build_data.py */\nwindow.SPDB=")
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        f.write(";\n")
+    log(f"写出 {out} ({os.path.getsize(out)/1e6:.2f} MB) + seasons.js")
+
+
+def reparse_local():
+    """基于本地已有 data/seasons.json 重新解析干员叠层与装备叠层，无需联网拉取原始表。"""
+    src = os.path.join(DATA, "seasons.json")
+    payload = load(src)
+    for season in payload.get("seasons", []):
+        for op in season.get("operators", []):
+            for t in op.get("tiers", []):
+                t["stacks"] = build_tier_stacks(t.get("traits", []))
+        for eq in season.get("equipment", []):
+            eq["layers"] = parse_equip_layers(eq.get("effect", ""))
+    write_payload(payload)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-images", action="store_true")
+    ap.add_argument("--reparse", action="store_true", help="基于现有 seasons.json 离线重算叠层解析")
+    ap.add_argument("--refresh", action="store_true", help="强制重新拉取 _raw 缓存")
     args = ap.parse_args()
+
+    if args.reparse:
+        reparse_local()
+        return
 
     os.makedirs(RAW, exist_ok=True)
     os.makedirs(DATA, exist_ok=True)
@@ -719,7 +854,7 @@ def main():
     }
     for key, url in files.items():
         dest = os.path.join(RAW, key.split(":")[-1])
-        fetch(url, dest)
+        fetch(url, dest, force=args.refresh)
         log(f"  ok {key} ({os.path.getsize(dest)/1e6:.1f} MB)")
 
     log("[2/4] 解析 ...")
@@ -732,19 +867,19 @@ def main():
 
     log("[2.5/4] 解析装备与盟约数据 ...")
     cov_raw = [
-        fetch_text(u, os.path.join(RAW, f"cov_{i}.txt")) for i, u in enumerate(WIKI_COVENANT)
+        fetch_text(u, os.path.join(RAW, f"cov_sub_{i}.txt"), force=args.refresh) for i, u in enumerate(WIKI_COVENANT)
     ]
     cov_data = build_covenants(cov_raw)
     for cfg in SEASONS:
         COVENANT_CACHE[cfg["id"]] = cov_data
     log(f"  盟约描述: {len(cov_data)} 条")
-    eq_raw = fetch_text(WIKI_EQUIP, os.path.join(RAW, "equip_section.txt"))
+    eq_raw = fetch_text(WIKI_EQUIP, os.path.join(RAW, "equip_section.txt"), force=args.refresh)
     for cfg in SEASONS:
         EQUIPMENT_CACHE[cfg["id"]] = build_equipment(eq_raw, dig(tables[cfg["source"]], cfg["path"]))
         log(f"  {cfg['id']}: {len(EQUIPMENT_CACHE[cfg['id']])} 件装备")
 
     log("[2.6/4] 解析策略报告 ...")
-    strat_raw = fetch_text(WIKI_STRATEGY, os.path.join(RAW, "strategy.txt"))
+    strat_raw = fetch_text(WIKI_STRATEGY, os.path.join(RAW, "strategy.txt"), force=args.refresh)
     strat_data = build_strategies(strat_raw)
     for cfg in SEASONS:
         STRATEGY_CACHE[cfg["id"]] = strat_data

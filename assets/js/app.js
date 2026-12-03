@@ -78,8 +78,8 @@
     // 5) 清理残缺的尖括号
     s = s.replace(/&lt;|&gt;/g, "");
 
-    // 6) 换行
-    s = s.replace(/\r?\n/g, "<br>");
+    // 6) 换行（兼容游戏原文本中的字面量 \n）
+    s = s.replace(/\\n|\r?\n/g, "<br>");
 
     // 7) 【词条】可交互（仅限真实盟约名）
     if (TERMS.size) {
@@ -211,16 +211,25 @@
     let items;
     if (state.view === "sim") {
       const s = sim();
+      const eqById = new Map((season.equipment || []).map((e) => [e.id, e]));
       const names = new Set();
       s.picks.forEach((id) => {
         const op = season.operators.find((o) => o.id === id);
         if (!op) return;
-        (op.tiers[1] || op.tiers[0]).bonds.forEach((b) => names.add(b));
-        op.bonds.forEach((b) => names.add(b));
+        allBondsOf(op).forEach((b) => names.add(b));
+        const mb = simMorphBond(id, eqById);
+        if (mb) names.add(mb);
+      });
+      s.bench.forEach((id) => {
+        const op = season.operators.find((o) => o.id === id);
+        if (!op) return;
+        allBondsOf(op).forEach((b) => {
+          if (bondMap.get(b)?.activeType === "ALL") names.add(b);
+        });
       });
       items = [
-        [s.picks.length, "已选干员"],
-        [SIM_MAX, "阵容上限"],
+        [s.picks.length, "出战干员"],
+        [s.bench.length, "备战席"],
         [names.size, "涉及盟约"],
         [DATA.generated, "数据更新"],
       ];
@@ -609,7 +618,7 @@
     sim: {
       eyebrow: "SQUAD SIMULATOR / 阵容模拟",
       title: '阵容 <i>·</i> 模拟器',
-      lede: "选择本局禁用的盟约，再挑选最多 9 名干员，实时统计各盟约人数、由谁叠层、如何叠层与预计层数；可为当前干员装载两件装备（含变形同构体转职）。",
+      lede: "选择本局禁用的盟约，配置最多 9 名出战干员与 9 名备战席干员，实时统计各盟约人数（含投资人 / 奇迹 / 远见场下计数）、叠层来源与预计层数；可为出战干员装载两件装备（含变形同构体转职）。",
     },
     strat: {
       eyebrow: "S.W.E.E.P. · STRATEGY REPORT / 策略报告",
@@ -1042,9 +1051,22 @@
 
   /* ---------- 阵容模拟器 ---------- */
   const SIM_MAX = 9;
+  const BENCH_MAX = 9;
 
   function sim() {
-    if (!state.sim) state.sim = { banned: new Set(), picks: [], active: null, equip: {}, rank: "", core: "", sub: "" };
+    if (!state.sim) {
+      state.sim = {
+        banned: new Set(),
+        picks: [],
+        bench: [],
+        target: "picks",
+        active: null,
+        equip: {},
+        rank: "",
+        core: "",
+        sub: "",
+      };
+    }
     return state.sim;
   }
 
@@ -1055,6 +1077,10 @@
 
   function coreBondOf(op) {
     return (op.bonds || []).find((id) => bondMap.get(id)?.type === "SEASON") || null;
+  }
+
+  function coreBondsOf(op) {
+    return [...allBondsOf(op)].filter((id) => bondMap.get(id)?.type === "SEASON");
   }
 
   function simEquipOf(opId) {
@@ -1068,31 +1094,92 @@
     return new Set([...(t.bonds || []), ...(op.bonds || [])]);
   }
 
+  /**
+   * 干员是否可购买：
+   * 1) 拥有核心盟约（阵营类）：单阵营一经禁用即不可选；多阵营只要仍有至少一个未禁用阵营即可购买。
+   * 2) 无核心盟约（纯附加盟约）：采用交叉禁用，只要仍有至少一个未禁用附加盟约即可购买，全部被禁才吃 Ban。
+   * 注：Ban 选只影响干员池，不剥离存活干员身上的盟约；若存活干员仍能凑够激活人数，对应盟约照常激活与叠层。
+   */
   function simOpAvailable(op) {
     const s = sim();
-    for (const b of allBondsOf(op)) if (s.banned.has(b)) return false;
-    return true;
+    if (!s.banned.size) return true;
+    const bonds = [...allBondsOf(op)];
+    const cores = bonds.filter((b) => bondMap.get(b)?.type === "SEASON");
+    if (cores.length) return cores.some((b) => !s.banned.has(b));
+    return bonds.some((b) => !s.banned.has(b));
   }
 
-  function isMorphEquipped(opId) {
-    return simEquipOf(opId).some((id) => {
-      const e = id ? (season.equipment || []).find((x) => x.id === id) : null;
-      return e && e.name === "变形同构体";
-    });
+  /** 无论变形同构体装在槽位 1 还是槽位 2，都取另一件装备提供的盟约 */
+  function simMorphBond(opId, eqById) {
+    const slots = simEquipOf(opId);
+    const items = slots.map((id) => (id ? eqById.get(id) : null));
+    const morphIdx = items.findIndex((e) => e && (e.grantBond || e.name === "变形同构体"));
+    if (morphIdx < 0) return null;
+    const other = items[1 - morphIdx];
+    return other && other.bond ? other.bond : null;
   }
 
   function rankBadge(n) {
     return `<i class="rankbadge-mini" style="--rk:${RANK_COLOR[n] || "#9aa8a1"}">${ROMAN[n] || n}</i>`;
   }
 
-  function simTogglePick(id) {
+  function simAddOp(id) {
     const s = sim();
-    const i = s.picks.indexOf(id);
-    if (i >= 0) {
+    if (s.picks.includes(id) || s.bench.includes(id)) return;
+    if (s.target === "bench") {
+      if (s.bench.length >= BENCH_MAX) {
+        toast(`备战席已满（${BENCH_MAX}/${BENCH_MAX}）`);
+        return;
+      }
+      s.bench.push(id);
+    } else {
+      if (s.picks.length >= SIM_MAX) {
+        toast(`出战阵容已满（${SIM_MAX}/${SIM_MAX}）`);
+        return;
+      }
+      s.picks.push(id);
+      s.active = id;
+    }
+    renderSimulator();
+  }
+
+  function simRemoveOp(id, zone) {
+    const s = sim();
+    if (zone === "bench") {
+      const i = s.bench.indexOf(id);
+      if (i >= 0) s.bench.splice(i, 1);
+    } else {
+      const i = s.picks.indexOf(id);
+      if (i >= 0) {
+        s.picks.splice(i, 1);
+        if (s.active === id) s.active = s.picks[0] || null;
+        delete s.equip[id];
+      }
+    }
+    renderSimulator();
+  }
+
+  function simMoveOp(id, toZone) {
+    const s = sim();
+    if (toZone === "bench") {
+      if (s.bench.length >= BENCH_MAX) {
+        toast(`备战席已满（${BENCH_MAX}/${BENCH_MAX}）`);
+        return;
+      }
+      const i = s.picks.indexOf(id);
+      if (i < 0) return;
       s.picks.splice(i, 1);
       if (s.active === id) s.active = s.picks[0] || null;
       delete s.equip[id];
-    } else if (s.picks.length < SIM_MAX) {
+      s.bench.push(id);
+    } else {
+      if (s.picks.length >= SIM_MAX) {
+        toast(`出战阵容已满（${SIM_MAX}/${SIM_MAX}）`);
+        return;
+      }
+      const i = s.bench.indexOf(id);
+      if (i < 0) return;
+      s.bench.splice(i, 1);
       s.picks.push(id);
       s.active = id;
     }
@@ -1149,43 +1236,58 @@
   }
 
   function renderSimulator() {
-    renderStats();
     const s = sim();
     const ops = season.operators;
     const equip = season.equipment || [];
     const eqById = new Map(equip.map((e) => [e.id, e]));
     const byId = new Map(ops.map((o) => [o.id, o]));
 
-    // 清除被禁用盟约影响的选择
+    // 清除被禁用盟约影响的选择（出战与备战席同步清理）
     s.picks = s.picks.filter((id) => {
       const op = byId.get(id);
-      return op && simOpAvailable(op);
+      const ok = op && simOpAvailable(op);
+      if (!ok) delete s.equip[id];
+      return ok;
+    });
+    s.bench = s.bench.filter((id) => {
+      const op = byId.get(id);
+      return op && simOpAvailable(op) && !s.picks.includes(id);
     });
     if (s.active && !s.picks.includes(s.active)) s.active = s.picks[0] || null;
+    renderStats();
 
-    // 每名干员的盟约集合（含变形同构体转职）
+    // 出战干员生效的盟约集合（含变形同构体转职；存活干员保留全部盟约，不被 Ban 剥离）
     const bondsOf = new Map();
     s.picks.forEach((id) => {
       const op = byId.get(id);
       if (!op) return;
       const set = allBondsOf(op);
-      const [, other] = simEquipOf(id);
-      if (isMorphEquipped(id)) {
-        const e = other ? eqById.get(other) : null;
-        if (e && e.bond) set.add(e.bond);
-      }
+      const mb = simMorphBond(id, eqById);
+      if (mb) set.add(mb);
       bondsOf.set(id, set);
     });
 
-    // 人数与激活状态
+    // 人数与激活状态（备战席仅 activeType === "ALL" 的盟约计人数：投资人 / 奇迹 / 远见）
     const counts = new Map();
+    const benchCounts = new Map();
     bondsOf.forEach((set) =>
       set.forEach((bid) => {
         const nm = bondName(bid);
         counts.set(nm, (counts.get(nm) || 0) + 1);
       })
     );
-    // 调和：激活时使所有核心盟约的激活人数 +1
+    s.bench.forEach((id) => {
+      const op = byId.get(id);
+      if (!op) return;
+      allBondsOf(op).forEach((bid) => {
+        if (bondMap.get(bid)?.activeType !== "ALL") return;
+        const nm = bondName(bid);
+        counts.set(nm, (counts.get(nm) || 0) + 1);
+        benchCounts.set(nm, (benchCounts.get(nm) || 0) + 1);
+      });
+    });
+
+    // 调和：激活时使所有核心盟约的激活人数 +1（仅在场生效）
     const maniBond = bondByName.get("调和");
     const maniOn = (counts.get("调和") || 0) >= (maniBond && maniBond.people ? maniBond.people : 1);
     const effCount = (nm) => {
@@ -1196,19 +1298,39 @@
     const activated = (nm) => {
       const b = bondByName.get(nm);
       const need = b && b.people ? b.people : 1;
+      if (nm === "独行") return effCount(nm) === 1;
       return effCount(nm) >= need;
     };
+    const invOn = activated("投资人");
 
     // 叠层汇总
     const cov = new Map();
     const touch = (nm) => {
-      if (!cov.has(nm)) cov.set(nm, { layers: [], permB: 0, permR: 0, tempB: 0, tempR: 0, converts: [] });
+      if (!cov.has(nm)) cov.set(nm, { layers: [], permB: 0, permR: 0, once: 0, tempB: 0, tempR: 0, converts: [] });
       return cov.get(nm);
     };
     counts.forEach((_c, nm) => touch(nm));
 
-    const isRestPhase = (trig) => ["休整期结束时", "进入休整期时"].includes(trig);
+    const isRestPhase = (trig) => ["休整期结束时", "进入休整期时", "休整期开始时", "刷新时"].includes(trig);
+    const isOncePhase = (trig) => ["获得时", "装备时"].includes(trig);
+    const addLayerNum = (c, n, trig, temp) => {
+      if (!n) return;
+      if (temp) {
+        if (isRestPhase(trig)) c.tempR += n;
+        else c.tempB += n;
+      } else if (isOncePhase(trig)) {
+        c.once += n;
+      } else if (isRestPhase(trig)) {
+        c.permR += n;
+      } else {
+        c.permB += n;
+      }
+    };
 
+    // 「层数最多」规则需等其它来源结算完才能确定目标，先收集、延后处理
+    const deferredHighest = [];
+
+    // 1) 出战阵容叠层与装备叠层
     s.picks.forEach((id) => {
       const op = byId.get(id);
       if (!op) return;
@@ -1216,19 +1338,111 @@
       const coreNm = bondName(coreBondOf(op) || op.bonds[0]);
       const mine = [...bondsOf.get(id)].map(bondName);
       (tier.stacks || []).forEach((st) => {
-        let targets;
-        if (st.mode === "covenant") targets = (st.cvs && st.cvs.length ? st.cvs : [st.cv]).filter(Boolean);
-        else if (st.mode === "coreAll")
+        if (st.mode === "highest") {
+          deferredHighest.push({ who: op.name, op, st, fromBench: false });
+          return;
+        }
+        // 焰尾：整备区每有一名干员，使已激活的【卡西米尔】【迅捷】+N
+        if (st.benchCount) {
+          const bLen = s.bench.length;
+          const targets = (st.cvs && st.cvs.length ? st.cvs : [st.cv]).filter(Boolean);
+          targets.forEach((t) => {
+            const c = touch(t);
+            const on = activated(t) && bLen > 0;
+            const amt = st.n * bLen;
+            c.layers.push({
+              who: op.name,
+              n: amt,
+              note: bLen === 0 ? "备战席 0 人" : "",
+              trig: st.trig,
+              cap: st.cap,
+              benchMul: bLen > 0 ? bLen : 0,
+              inactive: !on,
+              offLabel: !activated(t) ? "未激活" : bLen === 0 ? "备战席为空" : "",
+            });
+            if (on) addLayerNum(c, amt, st.trig, !!st.temp);
+          });
+          return;
+        }
+        // 淬羽赫默：使整备区每名干员已激活的盟约层数 +N
+        if (st.benchMembers) {
+          const hitByBond = new Map();
+          s.bench.forEach((bid) => {
+            const bop = byId.get(bid);
+            if (!bop) return;
+            allBondsOf(bop).forEach((b) => {
+              const nm = bondName(b);
+              if (activated(nm)) hitByBond.set(nm, (hitByBond.get(nm) || 0) + 1);
+            });
+          });
+          if (!hitByBond.size) {
+            const c = touch(coreNm);
+            c.layers.push({
+              who: op.name,
+              n: st.n,
+              trig: st.trig,
+              inactive: true,
+              offLabel: s.bench.length ? "备战席无已激活盟约" : "备战席为空",
+            });
+            return;
+          }
+          hitByBond.forEach((cnt, nm) => {
+            const c = touch(nm);
+            const amt = st.n * cnt;
+            c.layers.push({
+              who: op.name,
+              n: amt,
+              trig: st.trig,
+              benchMul: cnt,
+              inactive: false,
+            });
+            addLayerNum(c, amt, st.trig, !!st.temp);
+          });
+          return;
+        }
+        let targets = [];
+        let forceInactive = false;
+        let offLabel = "";
+        if (st.mode === "covenant") {
+          targets = (st.cvs && st.cvs.length ? st.cvs : [st.cv]).filter(Boolean);
+        } else if (st.mode === "coreAll") {
           targets = [...counts.keys()].filter((n) => {
             const b = bondByName.get(n);
             return b && b.type === "SEASON" && activated(n);
           });
-        else if (st.mode === "all") targets = mine.filter(activated);
-        else targets = [coreNm];
-        if (!targets.length) targets = [coreNm];
+          if (!targets.length) {
+            // 场上暂无已激活的核心盟约：绝不误加到附加盟约，仅在干员自身盟约下做未激活提示
+            targets = [coreNm].filter(Boolean);
+            forceInactive = true;
+            offLabel = "需激活核心盟约";
+          }
+        } else if (st.mode === "subAll") {
+          targets = [...counts.keys()].filter((n) => {
+            const b = bondByName.get(n);
+            return b && b.type !== "SEASON" && activated(n);
+          });
+          if (!targets.length) {
+            targets = [coreNm].filter(Boolean);
+            forceInactive = true;
+            offLabel = "需激活附加盟约";
+          }
+        } else if (st.mode === "all") {
+          if (!st.needActive) {
+            targets = mine.length ? mine : [coreNm].filter(Boolean);
+          } else {
+            targets = mine.filter(activated);
+            if (!targets.length) {
+              targets = mine.length ? mine : [coreNm].filter(Boolean);
+              forceInactive = true;
+            }
+          }
+        } else {
+          targets = [coreNm].filter(Boolean);
+        }
+        const invBoost = invOn && st.trig === "获得时";
         targets.forEach((t) => {
           const c = touch(t);
-          const on = activated(t) || !st.needActive;
+          const on = !forceInactive && (activated(t) || !st.needActive);
           if (st.mode === "convert") {
             c.converts.push({ who: op.name, n: st.n, perMember: !!st.perMember, trig: st.trig, inactive: !on });
             return;
@@ -1236,59 +1450,189 @@
           c.layers.push({
             who: op.name,
             n: st.n,
+            note: st.note || "",
             trig: st.trig,
             cap: st.cap,
             skill: st.trig === "每次开启技能",
             temp: !!st.temp,
+            invBoost,
             inactive: !on,
+            offLabel: !on ? offLabel : "",
           });
-          if (on) {
-            const rest = isRestPhase(st.trig);
-            if (st.temp) {
-              if (rest) c.tempR += st.n;
-              else c.tempB += st.n;
-            } else if (rest) c.permR += st.n;
-            else c.permB += st.n;
-          }
+          if (on) addLayerNum(c, st.n, st.trig, !!st.temp);
         });
       });
       simEquipOf(id).forEach((eid) => {
         const e = eid ? eqById.get(eid) : null;
-        if (!e || !e.layers) return;
+        if (!e || !e.layers || !e.layers.length) return;
+        const eqTargets = mine.length ? mine : [coreNm].filter(Boolean);
         e.layers.forEach((l) => {
-          const c = touch(coreNm);
-          const on = activated(coreNm);
-          c.layers.push({ who: op.name, n: l.n, trig: l.trig, eq: e.name, inactive: !on });
-          if (on) {
-            if (isRestPhase(l.trig)) c.permR += l.n;
-            else c.permB += l.n;
-          }
+          const needActive = l.needActive !== false;
+          eqTargets.forEach((t) => {
+            const c = touch(t);
+            const on = activated(t) || !needActive;
+            c.layers.push({
+              who: op.name,
+              n: l.n,
+              trig: l.trig,
+              cap: l.cap,
+              temp: !!l.temp,
+              eq: e.name,
+              inactive: !on,
+            });
+            if (on) addLayerNum(c, l.n, l.trig, !!l.temp);
+          });
         });
       });
     });
 
-    // 阵容槽
+    // 2) 备战席干员叠层：仅结算「此干员在整备区也生效」（夏栎 / 星源 / 复奏 / 镜匠）与「获得时」单次叠加；
+    // 远见 / 奇迹 / 投资人等干员的非场下特质（如寒檀、渡桥、空弦、可露希尔）与盟约激活人数独立，不在备战席触发叠层。
+    s.bench.forEach((id) => {
+      const op = byId.get(id);
+      if (!op) return;
+      const tier = op.tiers[1] || op.tiers[0];
+      const coreNm = bondName(coreBondOf(op) || op.bonds[0]);
+      const mine = [...allBondsOf(op)].map(bondName);
+      (tier.stacks || []).forEach((st) => {
+        const canBench = !!st.bench || st.trig === "获得时";
+        if (!canBench) return;
+        if (st.mode === "highest") {
+          deferredHighest.push({ who: op.name, op, st, fromBench: true });
+          return;
+        }
+        let targets = [];
+        let forceInactive = false;
+        let offLabel = "";
+        if (st.mode === "covenant") {
+          targets = (st.cvs && st.cvs.length ? st.cvs : [st.cv]).filter(Boolean);
+        } else if (st.mode === "subAll") {
+          targets = [...counts.keys()].filter((n) => {
+            const b = bondByName.get(n);
+            return b && b.type !== "SEASON" && activated(n);
+          });
+          if (!targets.length) {
+            targets = [coreNm].filter(Boolean);
+            forceInactive = true;
+            offLabel = "需激活附加盟约";
+          }
+        } else if (st.mode === "all") {
+          targets = st.needActive ? mine.filter(activated) : mine;
+          if (!targets.length) {
+            targets = mine.length ? mine : [coreNm].filter(Boolean);
+            forceInactive = true;
+          }
+        } else {
+          targets = [coreNm].filter(Boolean);
+        }
+        const invBoost = invOn && st.trig === "获得时";
+        targets.forEach((t) => {
+          const c = touch(t);
+          const on = !forceInactive && (activated(t) || !st.needActive);
+          c.layers.push({
+            who: op.name,
+            n: st.n,
+            note: st.note || "",
+            trig: st.trig,
+            cap: st.cap,
+            temp: !!st.temp,
+            fromBench: true,
+            invBoost,
+            inactive: !on,
+            offLabel: !on ? offLabel : "",
+          });
+          if (on) addLayerNum(c, st.n, st.trig, !!st.temp);
+        });
+      });
+    });
+
+    // 二阶段：结算「使当前已激活且层数最多的盟约 +N」
+    // 此时其它来源已结算完毕，可以确定哪个盟约层数最高
+    deferredHighest.forEach(({ who, op, st, fromBench }) => {
+      const layerTotal = (nm) => {
+        const c = cov.get(nm);
+        if (!c) return 0;
+        const base = counts.get(nm) || 0;
+        const cap = c.converts.reduce((s, cv) => s + cv.n * (cv.perMember ? base : 1), 0);
+        return c.permB + c.permR + c.once + Math.min(c.tempB + c.tempR, cap);
+      };
+      let best = null;
+      let bestN = -1;
+      counts.forEach((_c, nm) => {
+        if (!activated(nm)) return;
+        const v = layerTotal(nm);
+        if (v > bestN) {
+          bestN = v;
+          best = nm;
+        }
+      });
+      if (!best) {
+        // 没有任何已激活的盟约：规则不生效，挂到该干员的核心/首个盟约上做红字提示
+        const nm = bondName(coreBondOf(op) || op?.bonds?.[0] || "");
+        if (!nm) return;
+        const c = touch(nm);
+        c.layers.push({ who, n: st.n, trig: st.trig, cap: st.cap, highest: true, fromBench: !!fromBench, inactive: true });
+        return;
+      }
+      const c = touch(best);
+      c.layers.push({
+        who,
+        n: st.n,
+        trig: st.trig,
+        cap: st.cap,
+        highest: true,
+        target: best,
+        fromBench: !!fromBench,
+        inactive: false,
+      });
+      addLayerNum(c, st.n, st.trig, !!st.temp);
+    });
+
+    // 出战阵容槽
     const slots = [];
     for (let i = 0; i < SIM_MAX; i++) {
       const id = s.picks[i];
       const op = id ? byId.get(id) : null;
       if (op) {
-        const core = coreBondOf(op);
+        const cores = coreBondsOf(op).map(bondName);
         slots.push(`<button class="simslot ${s.active === id ? "is-active" : ""}" data-simslot="${id}" type="button" title="${esc(
           op.name
         )}">
           ${rankBadge(op.rank)}
           <img src="assets/img/ops/${esc(op.id)}.webp" alt="${esc(op.name)}">
           <span>${esc(op.name)}</span>
-          <i class="simslot__x" data-simremove="${id}">×</i>
-          ${core ? `<em>${esc(bondName(core))}</em>` : ""}
+          <i class="simslot__mv" data-simmove="bench" data-opid="${id}" title="移至备战席">↓</i>
+          <i class="simslot__x" data-simremove="${id}" data-zone="picks" title="移出阵容">×</i>
+          ${cores.length ? `<em>${esc(cores.join(" / "))}</em>` : ""}
         </button>`);
       } else {
-        slots.push(`<div class="simslot simslot--empty"><span>空位</span></div>`);
+        slots.push(`<button class="simslot simslot--empty" data-simtarget="picks" type="button" title="点击切换到添加到出战阵容"><span>空位</span></button>`);
       }
     }
 
-    // 装备槽
+    // 备战席槽（9 格，无装备）
+    const benchSlots = [];
+    for (let i = 0; i < BENCH_MAX; i++) {
+      const id = s.bench[i];
+      const op = id ? byId.get(id) : null;
+      if (op) {
+        const allTags = [...allBondsOf(op)]
+          .filter((b) => bondMap.get(b)?.activeType === "ALL")
+          .map(bondName);
+        benchSlots.push(`<div class="simslot simslot--bench" title="${esc(op.name)}">
+          ${rankBadge(op.rank)}
+          <img src="assets/img/ops/${esc(op.id)}.webp" alt="${esc(op.name)}">
+          <span>${esc(op.name)}</span>
+          <i class="simslot__mv" data-simmove="picks" data-opid="${id}" title="移至出战阵容">↑</i>
+          <i class="simslot__x" data-simremove="${id}" data-zone="bench" title="移出备战席">×</i>
+          ${allTags.length ? `<em>${esc(allTags.join(" / "))}</em>` : ""}
+        </div>`);
+      } else {
+        benchSlots.push(`<button class="simslot simslot--empty" data-simtarget="bench" type="button" title="点击切换到添加到备战席"><span>备战</span></button>`);
+      }
+    }
+
+    // 装备槽（仅出战干员）
     const activeOp = s.active ? byId.get(s.active) : null;
     let equipHTML = "";
     if (activeOp) {
@@ -1306,7 +1650,7 @@
         </button>`;
       };
       equipHTML = `<div class="simequip">
-        <div class="simequip__head">为 <b>${esc(activeOp.name)}</b> 装载装备 <em>（变形同构体需与另一件带盟约的装备搭配）</em></div>
+        <div class="simequip__head">为 <b>${esc(activeOp.name)}</b> 装载装备 <em>（变形同构体放任一槽位均可，需与另一件带盟约的装备搭配）</em></div>
         <div class="simequip__slots">${slot(a, 0)}${slot(b, 1)}</div>
       </div>`;
     }
@@ -1322,22 +1666,28 @@
         const c = cov.get(name);
         const on = activated(name);
         const baseCount = counts.get(name) || 0;
+        const bCnt = benchCounts.get(name) || 0;
         const convCap = c.converts.reduce((s, cv) => s + cv.n * (cv.perMember ? baseCount : 1), 0);
         const temp = c.tempB + c.tempR;
         const converted = Math.min(temp, convCap);
-        const total = c.permB + c.permR + converted;
+        const total = c.permB + c.permR + c.once + converted;
         const rows =
           c.layers
             .map(
               (l) => `<li class="${l.inactive ? "is-off" : ""}">
               <b>${esc(l.who)}</b>
               <span>${esc(l.trig || "生效")}</span>
-              <em>+${l.n}</em>
+              <em>${l.note ? esc(l.note) : `+${l.n}`}</em>
+              ${l.note ? '<i class="simtag simtag--note">动态</i>' : ""}
+              ${l.fromBench ? '<i class="simtag simtag--bench">备战席</i>' : ""}
+              ${l.benchMul ? `<i class="simtag simtag--bench">×${l.benchMul} 备战</i>` : ""}
+              ${l.invBoost ? '<i class="simtag simtag--inv">可能受投资人影响</i>' : ""}
               ${l.skill ? '<i class="simtag simtag--skill">技能×1</i>' : ""}
               ${l.cap ? `<i class="simtag">上限 ${l.cap}</i>` : ""}
               ${l.temp ? '<i class="simtag simtag--temp">临时</i>' : ""}
               ${l.eq ? `<i class="simtag simtag--eq">${esc(l.eq)}</i>` : ""}
-              ${l.inactive ? '<i class="simtag simtag--off">未激活</i>' : ""}
+              ${l.highest ? `<i class="simtag simtag--high">层数最多${l.target ? ` → ${esc(l.target)}` : ""}</i>` : ""}
+              ${l.inactive ? `<i class="simtag simtag--off">${esc(l.offLabel || "未激活")}</i>` : ""}
             </li>`
             )
             .join("") +
@@ -1353,13 +1703,20 @@
             </li>`;
             })
             .join("");
-        const split = `战斗 ${c.permB} · 整备 ${c.permR}${temp ? ` · 临时 ${temp} → 转化 ${converted}` : ""}`;
+        const split = `战斗 ${c.permB} · 整备 ${c.permR}${c.once ? ` · 单次 ${c.once}` : ""}${
+          temp ? ` · 临时 ${temp} → 转化 ${converted}` : ""
+        }`;
+        const countExtra = [
+          maniOn && bondByName.get(name)?.type === "SEASON" ? "调和 +1" : "",
+          bCnt ? `含备战 ${bCnt}` : "",
+          name === "独行" && baseCount >= 2 ? "≥2人失效" : "",
+        ]
+          .filter(Boolean)
+          .join("，");
         return `<div class="covrow ${on ? "" : "is-off"}">
           <div class="covrow__head">
             <span class="covrow__name" data-cov="${esc(name)}">${esc(name)}</span>
-            <span class="covrow__count">${effCount(name)} 人${
-              maniOn && bondByName.get(name)?.type === "SEASON" ? "（调和 +1）" : ""
-            }</span>
+            <span class="covrow__count">${effCount(name)} 人${countExtra ? `（${countExtra}）` : ""}</span>
             <i class="simtag ${on ? "simtag--on" : "simtag--off"}">${on ? "已激活" : "未激活"}</i>
             <span class="covrow__sum">≈ ${total} 层</span>
           </div>
@@ -1369,20 +1726,21 @@
       })
       .join("");
 
-    // 可选干员
-    const picked = new Set(s.picks);
+    // 可选干员（排除已在出战阵容或备战席的干员）
+    const picked = new Set([...s.picks, ...s.bench]);
     const rankOptions = [...new Set(ops.map((o) => o.rank))].sort((a, b) => a - b).map((r) => ({ value: r, label: `${r} 阶` }));
     const coreOptions = season.bonds.filter((b) => b.type === "SEASON").map((b) => ({ value: b.id, label: b.name }));
     const subOptions = season.bonds
       .filter((b) => b.type !== "SEASON" && !HIDDEN_BONDS.has(b.id) && !HIDDEN_BONDS.has(b.name))
       .map((b) => ({ value: b.id, label: b.name }));
 
+    const qLower = state.q.toLowerCase();
     const list = ops
       .filter((op) => simOpAvailable(op) && !picked.has(op.id))
       .filter((op) => !s.rank || op.rank === Number(s.rank))
-      .filter((op) => !s.core || coreBondOf(op) === s.core)
+      .filter((op) => !s.core || allBondsOf(op).has(s.core))
       .filter((op) => !s.sub || allBondsOf(op).has(s.sub))
-      .filter((op) => !state.q || op.name.includes(state.q));
+      .filter((op) => !qLower || op.name.toLowerCase().includes(qLower));
 
     const pickHtml = list
       .map(
@@ -1394,19 +1752,37 @@
       )
       .join("");
 
-    $("#resultCount").innerHTML = `<b>${s.picks.length}</b> / ${SIM_MAX} 名干员`;
+    $("#resultCount").innerHTML = `<b>${s.picks.length}</b> / ${SIM_MAX} 出战 · <b>${s.bench.length}</b> / ${BENCH_MAX} 备战`;
     $("#listFoot").hidden = true;
     $("#searchInput").placeholder = "搜索干员名…";
 
     $("#opList").innerHTML = `<div class="sim">
       <div class="sim__main">
-        <section class="sim__lineup">
-          <div class="sim__head"><h2>出战阵容</h2><span>点击头像设为当前干员，× 移除；最多 ${SIM_MAX} 名</span></div>
+        <section class="sim__lineup ${s.target === "picks" ? "is-target" : ""}">
+          <div class="sim__head">
+            <h2>出战阵容</h2>
+            <button class="simtarget ${s.target === "picks" ? "is-on" : ""}" data-simtarget="picks" type="button">${
+              s.target === "picks" ? "● 当前添加到出战" : "添加到出战"
+            }</button>
+            <span>点击头像装装备，↓ 移至备战席，× 移除（${s.picks.length}/${SIM_MAX}）</span>
+          </div>
           <div class="sim__slots">${slots.join("")}</div>
           ${equipHTML}
         </section>
+        <section class="sim__bench ${s.target === "bench" ? "is-target" : ""}">
+          <div class="sim__head">
+            <h2>备战席</h2>
+            <button class="simtarget ${s.target === "bench" ? "is-on" : ""}" data-simtarget="bench" type="button">${
+              s.target === "bench" ? "● 当前添加到备战席" : "添加到备战席"
+            }</button>
+            <span>投资人 / 奇迹 / 远见场下计人数；夏栎 / 星源 / 复奏 / 镜匠及获得时场下生效（${s.bench.length}/${BENCH_MAX}）</span>
+          </div>
+          <div class="sim__slots">${benchSlots.join("")}</div>
+        </section>
         <section class="sim__picker">
-          <div class="sim__head"><h3>可选干员</h3><span>${list.length} 名可选</span></div>
+          <div class="sim__head"><h3>可选干员</h3><span>点击加入<b>${
+            s.target === "bench" ? "备战席" : "出战阵容"
+          }</b> · ${list.length} 名可选</span></div>
           <div class="sim__filters">
             ${simSelect("rank", s.rank, rankOptions, "等级")}
             ${simSelect("core", s.core, coreOptions, "核心盟约")}
@@ -1429,6 +1805,8 @@
 
   let equipPickSlot = 0;
   function renderEquipPicker(rank) {
+    const s = sim();
+    const curId = s.active ? simEquipOf(s.active)[equipPickSlot] : null;
     const eqs = (season.equipment || []).filter((e) => !rank || e.level === Number(rank));
     return `<div class="mop__section" style="padding-top:0">
       <h4>选择装备 · 槽位 ${equipPickSlot + 1}</h4>
@@ -1441,6 +1819,7 @@
               .join("")}
           </select>
         </label>
+        ${curId ? '<button class="eqpick__clear" data-cleareq type="button">卸下当前装备</button>' : ""}
       </div>
       <div class="eqpick">${eqs
         .map(
@@ -1497,8 +1876,20 @@
           renderList();
           return;
         }
+        // 模拟器的「禁用盟约」chip 由下方专用监听器处理，此处必须提前退出，
+        // 否则会把盟约 id 兜底塞进 state.traits，污染干员视图的筛选结果
+        if (group === "simban") return;
         const target =
-          group === "rank" ? state.ranks : group === "core" ? state.core : group === "sub" ? state.sub : state.traits;
+          group === "rank"
+            ? state.ranks
+            : group === "core"
+              ? state.core
+              : group === "sub"
+                ? state.sub
+                : group === "trait"
+                  ? state.traits
+                  : null;
+        if (!target) return;
         if (value === "all") target.clear();
         else {
           const key = group === "rank" ? Number(value) : value;
@@ -1533,6 +1924,25 @@
 
     // 重置
     const reset = () => {
+      if (state.view === "sim") {
+        state.sim = {
+          banned: new Set(),
+          picks: [],
+          bench: [],
+          target: "picks",
+          active: null,
+          equip: {},
+          rank: "",
+          core: "",
+          sub: "",
+        };
+        state.q = "";
+        $("#searchInput").value = "";
+        renderFilters();
+        renderList();
+        toast("已重置模拟器");
+        return;
+      }
       state.mode = "ops";
       state.sbonds.clear();
       state.seff.clear();
@@ -1606,17 +2016,29 @@
       renderList();
     });
 
-    // 模拟器：选人 / 装备槽 / 移除
+    // 模拟器：选人 / 切换目标 / 上下场 / 装备槽 / 移除
     $("#opList").addEventListener("click", (e) => {
       const rm = e.target.closest("[data-simremove]");
       if (rm) {
         e.stopPropagation();
-        simTogglePick(rm.dataset.simremove);
+        simRemoveOp(rm.dataset.simremove, rm.dataset.zone || "picks");
+        return;
+      }
+      const mv = e.target.closest("[data-simmove]");
+      if (mv) {
+        e.stopPropagation();
+        simMoveOp(mv.dataset.opid, mv.dataset.simmove);
+        return;
+      }
+      const tgt = e.target.closest("[data-simtarget]");
+      if (tgt) {
+        sim().target = tgt.dataset.simtarget === "bench" ? "bench" : "picks";
+        renderSimulator();
         return;
       }
       const pick = e.target.closest("[data-simpick]");
       if (pick) {
-        simTogglePick(pick.dataset.simpick);
+        simAddOp(pick.dataset.simpick);
         return;
       }
       const slot = e.target.closest("[data-simslot]");
@@ -1661,8 +2083,16 @@
       onEquipRankChange(sel.value);
     });
 
-    // 模拟器：装备选择
+    // 模拟器：装备选择 / 卸下
     $("#modalBody").addEventListener("click", (e) => {
+      if (e.target.closest("[data-cleareq]")) {
+        const s = sim();
+        if (!s.active) return;
+        simEquipOf(s.active)[equipPickSlot] = null;
+        closeModal();
+        renderSimulator();
+        return;
+      }
       const item = e.target.closest("[data-pickeq]");
       if (!item) return;
       const s = sim();
